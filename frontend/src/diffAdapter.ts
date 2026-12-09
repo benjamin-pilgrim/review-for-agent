@@ -24,6 +24,11 @@ export function parsePatchToFileDiffs(patch: string): FileDiffMetadata[] {
   return files;
 }
 
+export function parsePatchToFirstFileDiff(patch: string): FileDiffMetadata | null {
+  const files = parsePatchToFileDiffs(patch);
+  return files[0] ?? null;
+}
+
 export function annotationSideToCommentSide(side: AnnotationSide): Side {
   return side === "deletions" ? "left" : "right";
 }

@@ -35,6 +35,7 @@ func main() {
 func runServerCommand(args []string) error {
 	fs := flag.NewFlagSet("review-for-agent", flag.ContinueOnError)
 	fs.SetOutput(os.Stderr)
+	all := fs.Bool("all", false, "review the full current repo snapshot")
 	noOpen := fs.Bool("no-open", false, "suppress auto-opening the browser")
 	if err := fs.Parse(args); err != nil {
 		if errors.Is(err, flag.ErrHelp) {
@@ -82,7 +83,12 @@ func runServerCommand(args []string) error {
 		go openBrowser(url)
 	}
 
-	if err := startServer(addr); err != nil {
+	reviewMode := ReviewModeChanges
+	if *all {
+		reviewMode = ReviewModeSnapshot
+	}
+
+	if err := startServer(addr, ServerOptions{ReviewMode: reviewMode}); err != nil {
 		return fmt.Errorf("server error: %w", err)
 	}
 	return nil

@@ -2,7 +2,7 @@
 
 A local code review tool for giving structured, line-level feedback to AI coding agents — without opening a PR.
 
-Review uncommitted changes in a GitHub-style diff view, leave inline comments, and export a Markdown file you can feed directly back to your AI agent.
+Review uncommitted changes, or the full current repo snapshot, in a GitHub-style diff view. Leave inline comments and export a Markdown file you can feed directly back to your AI agent.
 
 ![review-for-agent UI showing a code review with inline comments on a diff](docs/usage.jpeg)
 
@@ -19,7 +19,7 @@ After an AI coding agent edits files in your repo, there's no lightweight way to
 - **File-level comments** — feedback on an entire file, not tied to a specific line
 - **Global review comment** — overall feedback at the top of the review
 - **Structured export** — outputs both JSON and agent-friendly Markdown with diff context snippets
-- **Clipboard integration** — copies `review my comments on these changes in @rfa/comments_xxxx.md` to your clipboard on submit, ready to paste into your agent
+- **Clipboard integration** — copies a ready-to-paste prompt like `review my comments on these changes in @rfa/comments_xxxx.md` on submit
 - **Local** — no GitHub, no PRs. Single binary runtime with embedded frontend bundle
 
 ## Install
@@ -94,6 +94,14 @@ Opening http://localhost:4000/review
 
 Your browser opens with a diff of all uncommitted changes. Leave comments, then click **Submit Review**.
 
+To review the full current repo snapshot instead of just uncommitted changes:
+
+```sh
+review-for-agent --all
+```
+
+In `--all` mode, the UI shows every tracked file plus eligible untracked files as full-file additions, so you can review the current state cumulatively.
+
 ```
 Wrote rfa/comments_5ae2.json
 Wrote rfa/comments_5ae2.md
@@ -111,6 +119,7 @@ Paste that into your AI agent's chat to have it address your feedback.
 
 | Flag | Description |
 |------|-------------|
+| `--all` | Review the full current repo snapshot instead of uncommitted changes vs `HEAD` |
 | `--no-open` | Don't auto-open the browser (useful when re-running and refreshing an already open tab) |
 
 ### Environment variables
@@ -148,7 +157,7 @@ The server tries port 4000 first, then increments until it finds a free port.
 
 ### Ignore paths with `.rfaignore`
 
-If there are paths you never want in local review diffs (for example generated frontend bundles), add a `.rfaignore` file at repo root.
+If there are paths you never want in local review diffs or snapshot reviews (for example generated frontend bundles), add a `.rfaignore` file at repo root.
 
 Example:
 
@@ -156,7 +165,7 @@ Example:
 frontend/build/
 ```
 
-`review-for-agent` reads `.rfaignore` at startup and excludes matching paths when generating tracked and untracked diffs.
+`review-for-agent` reads `.rfaignore` at startup and excludes matching paths when generating tracked and untracked diffs, including `--all` snapshot reviews.
 Use one pattern per line. Empty lines and lines beginning with `#` are ignored.
 
 Lockfiles are always excluded by the server, even if they are not listed in `.rfaignore`:

@@ -1,4 +1,5 @@
 export type Side = "left" | "right";
+export type ReviewMode = "changes" | "snapshot";
 
 export type ReviewComment = {
   id: number;
@@ -15,6 +16,22 @@ export type SubmitRequest = {
   diff: string;
   globalComment: string;
   comments: SubmitComment[];
+};
+
+export type DiffResponse = {
+  diff: string;
+  reviewMode: ReviewMode;
+};
+
+export type ReviewFileSummary = {
+  path: string;
+  additions: number;
+  deletions: number;
+};
+
+export type ReviewFilesResponse = {
+  reviewMode: ReviewMode;
+  files: ReviewFileSummary[];
 };
 
 export type SubmitResponse = {

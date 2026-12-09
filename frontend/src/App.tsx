@@ -1,14 +1,23 @@
 import { FileDiff } from "@pierre/diffs/react";
 import { type DiffLineAnnotation, type FileDiffMetadata, type FileDiffOptions } from "@pierre/diffs";
-import { memo, useCallback, useEffect, useMemo, useRef, useState } from "react";
-import { fetchDiff, submitComments } from "./api";
+import { memo, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type KeyboardEvent } from "react";
+import { fetchDiff, fetchFileDiff, fetchReviewFiles, submitComments } from "./api";
 import {
   annotationSideToCommentSide,
   createLineAnnotations,
+  parsePatchToFirstFileDiff,
   createSelectedRange,
   parsePatchToFileDiffs,
 } from "./diffAdapter";
-import type { AnnotationMeta, DraftComment, ReviewComment, Side, SubmitComment } from "./types";
+import type {
+  AnnotationMeta,
+  DraftComment,
+  ReviewComment,
+  ReviewFileSummary,
+  ReviewMode,
+  Side,
+  SubmitComment,
+} from "./types";
 
 type DiffView = "unified" | "split";
 
@@ -19,6 +28,13 @@ type RangeAnchor = {
 };
 
 type CommentsByFile = Map<string, { line: ReviewComment[]; file: ReviewComment[] }>;
+
+type PersistedReviewState = {
+  expandedFileKeys: string[];
+  completedFileKeys: string[];
+};
+
+const REVIEW_STATE_STORAGE_PREFIX = "rfa-review-state";
 
 function isPrimarySubmitHotkey(event: { key: string; metaKey: boolean; ctrlKey: boolean }): boolean {
   return event.key === "Enter" && (event.metaKey || event.ctrlKey);
@@ -75,6 +91,93 @@ function getFileStats(fileDiff: FileDiffMetadata): { additions: number; deletion
 
 function getCommentsForFile(commentsByFile: CommentsByFile, file: string) {
   return commentsByFile.get(file) ?? { line: [], file: [] };
+}
+
+function hashFileKeys(keys: string[]): string {
+  let hash = 0;
+  for (const key of keys) {
+    for (let index = 0; index < key.length; index += 1) {
+      hash = (hash * 31 + key.charCodeAt(index)) >>> 0;
+    }
+  }
+
+  return hash.toString(36);
+}
+
+function buildReviewStateStorageKey(reviewMode: ReviewMode, fileKeys: string[]): string | null {
+  if (typeof window === "undefined" || fileKeys.length === 0) {
+    return null;
+  }
+
+  return [
+    REVIEW_STATE_STORAGE_PREFIX,
+    window.location.pathname,
+    reviewMode,
+    fileKeys.length,
+    hashFileKeys(fileKeys),
+  ].join(":");
+}
+
+function readPersistedReviewState(storageKey: string | null): PersistedReviewState | null {
+  if (!storageKey || typeof window === "undefined") {
+    return null;
+  }
+
+  const raw = window.sessionStorage.getItem(storageKey);
+  if (!raw) {
+    return null;
+  }
+
+  try {
+    const parsed = JSON.parse(raw) as PersistedReviewState;
+    return {
+      expandedFileKeys: Array.isArray(parsed.expandedFileKeys) ? parsed.expandedFileKeys : [],
+      completedFileKeys: Array.isArray(parsed.completedFileKeys) ? parsed.completedFileKeys : [],
+    };
+  } catch {
+    return null;
+  }
+}
+
+function writePersistedReviewState(storageKey: string | null, state: PersistedReviewState): void {
+  if (!storageKey || typeof window === "undefined") {
+    return;
+  }
+
+  window.sessionStorage.setItem(storageKey, JSON.stringify(state));
+}
+
+function findNextUnviewedFileKey(fileKeys: string[], completedFileKeys: Set<string>, currentKey: string): string | null {
+  if (fileKeys.length === 0) {
+    return null;
+  }
+
+  const startIndex = fileKeys.indexOf(currentKey);
+  if (startIndex === -1) {
+    return fileKeys.find((key) => !completedFileKeys.has(key)) ?? null;
+  }
+
+  for (let offset = 1; offset < fileKeys.length; offset += 1) {
+    const key = fileKeys[(startIndex + offset) % fileKeys.length];
+    if (!completedFileKeys.has(key)) {
+      return key;
+    }
+  }
+
+  return null;
+}
+
+function isTextEntryTarget(target: EventTarget | null): boolean {
+  if (!(target instanceof HTMLElement)) {
+    return false;
+  }
+
+  if (target.isContentEditable) {
+    return true;
+  }
+
+  const entryTarget = target.closest("textarea, input, select, [contenteditable='true']");
+  return entryTarget instanceof HTMLElement;
 }
 
 function InlineDraftAnnotation({
@@ -197,41 +300,17 @@ function FileLevelCommentForm({
   );
 }
 
-const FileListItem = memo(function FileListItem({
-  fileKey,
-  file,
-  additions,
-  deletions,
-  onScrollTo,
-}: {
-  fileKey: string;
-  file: string;
-  additions: number;
-  deletions: number;
-  onScrollTo: (key: string) => void;
-}) {
-  const handleClick = useCallback(() => onScrollTo(fileKey), [fileKey, onScrollTo]);
-
-  return (
-    <button
-      className="rfa-file-list-item"
-      onClick={handleClick}
-      type="button"
-    >
-      <span className="rfa-file-list-name">{file}</span>
-      <span className="rfa-file-list-stats">
-        <span className="rfa-file-list-additions">+{additions}</span>
-        <span className="rfa-file-list-deletions">-{deletions}</span>
-      </span>
-    </button>
-  );
-});
-
 const FileSection = memo(function FileSection({
   fileDiff,
   fileKey,
   file,
+  additions,
+  deletions,
   view,
+  reviewMode,
+  expanded,
+  completed,
+  loadError,
   submitted,
   commentsByFile,
   activeDraft,
@@ -243,12 +322,21 @@ const FileSection = memo(function FileSection({
   onSaveFileComment,
   onRemoveComment,
   onToggleFileDraft,
+  onToggleExpanded,
+  onToggleCompleted,
+  onRetryLoad,
   sectionRef,
 }: {
-  fileDiff: FileDiffMetadata;
+  fileDiff: FileDiffMetadata | null;
   fileKey: string;
   file: string;
+  additions: number;
+  deletions: number;
   view: DiffView;
+  reviewMode: ReviewMode;
+  expanded: boolean;
+  completed: boolean;
+  loadError: string | null;
   submitted: boolean;
   commentsByFile: CommentsByFile;
   activeDraft: DraftComment | null;
@@ -260,9 +348,12 @@ const FileSection = memo(function FileSection({
   onSaveFileComment: (file: string, body: string) => void;
   onRemoveComment: (id: number) => void;
   onToggleFileDraft: (file: string) => void;
+  onToggleExpanded: (key: string) => void;
+  onToggleCompleted: (key: string) => void;
+  onRetryLoad: (key: string) => void;
   sectionRef: (key: string, node: HTMLDivElement | null) => void;
 }) {
-  const isDeletedFile = fileDiff.type === "deleted";
+  const isDeletedFile = fileDiff?.type === "deleted";
   const { line: fileLineComments, file: fileLevelComments } = getCommentsForFile(commentsByFile, file);
   const draftForFile = activeDraft && activeDraft.file === file ? activeDraft : null;
 
@@ -275,6 +366,7 @@ const FileSection = memo(function FileSection({
     diffStyle: view,
     theme: "github-dark",
     themeType: "dark",
+    disableFileHeader: true,
     enableLineSelection: true,
     onLineNumberClick: (props) => {
       if (submitted) {
@@ -290,17 +382,87 @@ const FileSection = memo(function FileSection({
   const handleToggleFileDraft = useCallback(() => onToggleFileDraft(file), [file, onToggleFileDraft]);
   const handleCancelFileDraft = useCallback(() => onToggleFileDraft(file), [file, onToggleFileDraft]);
   const handleSaveFileComment = useCallback((body: string) => onSaveFileComment(file, body), [file, onSaveFileComment]);
+  const handleToggleExpanded = useCallback(() => onToggleExpanded(fileKey), [fileKey, onToggleExpanded]);
+  const handleToggleCompleted = useCallback(() => onToggleCompleted(fileKey), [fileKey, onToggleCompleted]);
+  const handleRetryLoad = useCallback(() => onRetryLoad(fileKey), [fileKey, onRetryLoad]);
+  const handleToolbarKeyDown = useCallback((event: KeyboardEvent<HTMLDivElement>) => {
+    if (reviewMode !== "snapshot") {
+      return;
+    }
+
+    if (event.key === "Enter") {
+      event.preventDefault();
+      handleToggleExpanded();
+      return;
+    }
+
+    if (event.key === " ") {
+      event.preventDefault();
+      handleToggleCompleted();
+    }
+  }, [handleToggleCompleted, handleToggleExpanded, reviewMode]);
+  const showFileCommentButton = reviewMode !== "snapshot" || expanded || fileDraftTarget === file || fileLevelComments.length > 0;
 
   const renderFileLevelMetadata = () => (
     <div className="rfa-header-metadata">
-      <div className="rfa-header-actions">
-        <button
-          className="rfa-btn rfa-file-comment-btn"
-          onClick={handleToggleFileDraft}
-          type="button"
-        >
-          + File comment
-        </button>
+      <div
+        aria-expanded={reviewMode === "snapshot" ? expanded : undefined}
+        className={`rfa-file-panel-toolbar ${reviewMode === "snapshot" ? "rfa-file-panel-toolbar-toggle" : ""}`}
+        onClick={reviewMode === "snapshot" ? handleToggleExpanded : undefined}
+        onKeyDown={reviewMode === "snapshot" ? handleToolbarKeyDown : undefined}
+        role={reviewMode === "snapshot" ? "button" : undefined}
+        tabIndex={reviewMode === "snapshot" ? 0 : undefined}
+      >
+        <div className="rfa-file-panel-header">
+          {reviewMode === "snapshot" ? (
+            <span className="rfa-file-panel-copy">
+              <span className="rfa-file-panel-name">{file}</span>
+              <span className="rfa-file-panel-stats">
+                <span className="rfa-file-list-additions">+{additions}</span>
+                <span className="rfa-file-list-deletions">-{deletions}</span>
+              </span>
+            </span>
+          ) : (
+            <div className="rfa-file-panel-copy">
+              <span className="rfa-file-panel-name">{file}</span>
+              <span className="rfa-file-panel-stats">
+                <span className="rfa-file-list-additions">+{additions}</span>
+                <span className="rfa-file-list-deletions">-{deletions}</span>
+              </span>
+            </div>
+          )}
+        </div>
+        <div className="rfa-header-actions">
+          {showFileCommentButton ? (
+            <button
+              className="rfa-btn rfa-file-comment-btn"
+              onClick={(event) => {
+                if (reviewMode === "snapshot") {
+                  event.stopPropagation();
+                }
+                handleToggleFileDraft();
+              }}
+              type="button"
+            >
+              + File comment
+            </button>
+          ) : null}
+          <button
+            aria-pressed={completed}
+            aria-label={completed ? `Mark ${file} as not viewed` : `Mark ${file} as viewed`}
+            className={`rfa-viewed-toggle ${completed ? "is-viewed" : ""}`}
+            onClick={(event) => {
+              if (reviewMode === "snapshot") {
+                event.stopPropagation();
+              }
+              handleToggleCompleted();
+            }}
+            title={completed ? "Viewed" : "Mark as viewed"}
+            type="button"
+          >
+            <span className="rfa-viewed-toggle-box" aria-hidden="true">{completed ? "✓" : ""}</span>
+          </button>
+        </div>
       </div>
 
       {fileDraftTarget === file && !submitted ? (
@@ -339,6 +501,7 @@ const FileSection = memo(function FileSection({
     return (
       <div
         className="rfa-file-diff"
+        data-file-key={fileKey}
         ref={(node) => sectionRef(fileKey, node)}
       >
         <div className="rfa-removed-file-card">
@@ -355,57 +518,78 @@ const FileSection = memo(function FileSection({
 
   return (
     <div
-      className="rfa-file-diff"
+      className={`rfa-file-diff ${expanded ? "is-expanded" : "is-collapsed"}`}
+      data-file-key={fileKey}
       ref={(node) => sectionRef(fileKey, node)}
     >
       <div className="rfa-file-level-panel">{renderFileLevelMetadata()}</div>
-      <FileDiff<AnnotationMeta>
-        fileDiff={fileDiff}
-        options={options}
-        lineAnnotations={lineAnnotations}
-        selectedLines={createSelectedRange(draftForFile)}
-        renderAnnotation={(annotation) => {
-          const metadata = annotation.metadata;
-          if (!metadata) {
-            return null;
-          }
+      {expanded ? (
+        <div className="rfa-file-panel-body">
+          {fileDiff ? (
+            <FileDiff<AnnotationMeta>
+              fileDiff={fileDiff}
+              options={options}
+              lineAnnotations={lineAnnotations}
+              selectedLines={createSelectedRange(draftForFile)}
+              renderAnnotation={(annotation) => {
+                const metadata = annotation.metadata;
+                if (!metadata) {
+                  return null;
+                }
 
-          if (metadata.kind === "draft") {
-            return (
-              <InlineDraftAnnotation
-                draft={metadata.draft}
-                onCancel={onCancelLineDraft}
-                onSave={onSaveLineDraft}
-              />
-            );
-          }
+                if (metadata.kind === "draft") {
+                  return (
+                    <InlineDraftAnnotation
+                      draft={metadata.draft}
+                      onCancel={onCancelLineDraft}
+                      onSave={onSaveLineDraft}
+                    />
+                  );
+                }
 
-          const comment = metadata.comment;
-          return (
-            <div className="rfa-comment-card" data-comment-id={comment.id}>
-              <div className="rfa-comment-header">
-                <span className="rfa-comment-location">
-                  {comment.file} - {formatLineRef(comment.startLine, comment.endLine)}
-                </span>
-                <button
-                  className="rfa-btn rfa-btn-delete"
-                  onClick={() => onRemoveComment(comment.id)}
-                  type="button"
-                >
-                  Delete
-                </button>
-              </div>
-              <div className="rfa-comment-body">{comment.body}</div>
+                const comment = metadata.comment;
+                return (
+                  <div className="rfa-comment-card" data-comment-id={comment.id}>
+                    <div className="rfa-comment-header">
+                      <span className="rfa-comment-location">
+                        {comment.file} - {formatLineRef(comment.startLine, comment.endLine)}
+                      </span>
+                      <button
+                        className="rfa-btn rfa-btn-delete"
+                        onClick={() => onRemoveComment(comment.id)}
+                        type="button"
+                      >
+                        Delete
+                      </button>
+                    </div>
+                    <div className="rfa-comment-body">{comment.body}</div>
+                  </div>
+                );
+              }}
+            />
+          ) : loadError ? (
+            <div className="rfa-collapsed-file-card">
+              <div>{loadError}</div>
+              <button className="rfa-btn rfa-btn-cancel rfa-inline-retry-btn" onClick={handleRetryLoad} type="button">
+                Retry
+              </button>
             </div>
-          );
-        }}
-      />
+          ) : (
+            <div className="rfa-collapsed-file-card">
+              <div>Loading file contents...</div>
+            </div>
+          )}
+        </div>
+      ) : null}
     </div>
   );
 });
 
 export default function App() {
   const [diffString, setDiffString] = useState("");
+  const [snapshotFiles, setSnapshotFiles] = useState<ReviewFileSummary[]>([]);
+  const [snapshotDiffs, setSnapshotDiffs] = useState<Record<string, string>>({});
+  const [reviewMode, setReviewMode] = useState<ReviewMode>("changes");
   const [view, setView] = useState<DiffView>("unified");
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
@@ -423,20 +607,46 @@ export default function App() {
   const [submittedText, setSubmittedText] = useState<string | null>(null);
   const [submittedMdPath, setSubmittedMdPath] = useState<string | null>(null);
   const [clipboardText, setClipboardText] = useState<string | null>(null);
+  const [expandedFileKeys, setExpandedFileKeys] = useState<Set<string>>(() => new Set());
+  const [completedFileKeys, setCompletedFileKeys] = useState<Set<string>>(() => new Set());
+  const [snapshotDiffErrors, setSnapshotDiffErrors] = useState<Record<string, string>>({});
   const fileSectionRefs = useRef<Record<string, HTMLDivElement | null>>({});
+  const pendingScrollAnchorRef = useRef<{ key: string; top: number } | null>(null);
+  const pendingInitialFocusKeyRef = useRef<string | null>(null);
+  const snapshotDiffsRef = useRef<Record<string, string>>({});
+  const snapshotDiffPromisesRef = useRef<Record<string, Promise<string>>>({});
   const globalCommentRef = useRef<HTMLTextAreaElement | null>(null);
   const isSecureContext = typeof window !== "undefined" && window.isSecureContext;
 
   useEffect(() => {
     let cancelled = false;
 
-    fetchDiff()
-      .then((diff) => {
+    fetchReviewFiles()
+      .then(async (response) => {
         if (cancelled) {
           return;
         }
 
-        setDiffString(diff);
+        setReviewMode(response.reviewMode);
+        if (response.reviewMode === "snapshot") {
+          setSnapshotFiles(response.files);
+          setDiffString("");
+          setSnapshotDiffs({});
+          setSnapshotDiffErrors({});
+          setLoading(false);
+          return;
+        }
+
+        const diffResponse = await fetchDiff();
+        if (cancelled) {
+          return;
+        }
+
+        setSnapshotFiles([]);
+        setSnapshotDiffs({});
+        setSnapshotDiffErrors({});
+        setDiffString(diffResponse.diff);
+        setReviewMode(diffResponse.reviewMode);
         setLoading(false);
       })
       .catch((fetchError: unknown) => {
@@ -454,6 +664,10 @@ export default function App() {
     };
   }, []);
 
+  useEffect(() => {
+    snapshotDiffsRef.current = snapshotDiffs;
+  }, [snapshotDiffs]);
+
   const submitText = useMemo(() => {
     if (submittedText !== null) {
       return submittedText;
@@ -462,10 +676,30 @@ export default function App() {
     return `${count} ${count === 1 ? "comment" : "comments"}`;
   }, [comments.length, submittedText]);
 
-  const files = useMemo(() => parsePatchToFileDiffs(diffString), [diffString]);
+  const reviewSubtitle = reviewMode === "snapshot"
+    ? "Full current repo snapshot. Files open on demand to keep the page responsive."
+    : "Uncommitted changes vs HEAD";
+
+  const files = useMemo(
+    () => (reviewMode === "changes" ? parsePatchToFileDiffs(diffString) : []),
+    [diffString, reviewMode],
+  );
+  const snapshotFileDiffs = useMemo(() => {
+    const entries = Object.entries(snapshotDiffs).map(([path, patch]) => [path, parsePatchToFirstFileDiff(patch)] as const);
+    return Object.fromEntries(entries);
+  }, [snapshotDiffs]);
   const fileSummaries = useMemo(
-    () =>
-      files.map((fileDiff, index) => {
+    () => {
+      if (reviewMode === "snapshot") {
+        return snapshotFiles.map((file) => ({
+          key: file.path,
+          file: file.path,
+          additions: file.additions,
+          deletions: file.deletions,
+        }));
+      }
+
+      return files.map((fileDiff, index) => {
         const file = getFileName(fileDiff);
         const stats = getFileStats(fileDiff);
         return {
@@ -474,9 +708,90 @@ export default function App() {
           additions: stats.additions,
           deletions: stats.deletions,
         };
-      }),
-    [files],
+      });
+    },
+    [files, reviewMode, snapshotFiles],
   );
+  const fileKeys = useMemo(
+    () => fileSummaries.map((summary) => summary.key),
+    [fileSummaries],
+  );
+  const reviewStateStorageKey = useMemo(
+    () => buildReviewStateStorageKey(reviewMode, fileKeys),
+    [fileKeys, reviewMode],
+  );
+
+  const focusSectionHeader = useCallback((key: string | null) => {
+    if (!key) {
+      return;
+    }
+
+    window.requestAnimationFrame(() => {
+      const section = fileSectionRefs.current[key];
+      const header = section?.querySelector(".rfa-file-panel-toolbar-toggle");
+      if (header instanceof HTMLElement) {
+        header.focus();
+      }
+    });
+  }, []);
+
+  useEffect(() => {
+    if (fileKeys.length === 0) {
+      setExpandedFileKeys(new Set());
+      setCompletedFileKeys(new Set());
+      pendingInitialFocusKeyRef.current = null;
+      return;
+    }
+
+    const validKeys = new Set(fileKeys);
+    const persisted = readPersistedReviewState(reviewStateStorageKey);
+    const nextCompletedKeys = (persisted?.completedFileKeys ?? []).filter((key) => validKeys.has(key));
+    const completed = new Set(nextCompletedKeys);
+    const persistedExpandedKeys = (persisted?.expandedFileKeys ?? []).filter((key) => validKeys.has(key));
+
+    let expanded: Set<string>;
+    if (reviewMode === "snapshot") {
+      const fallbackKey = persistedExpandedKeys[0]
+        ?? fileKeys.find((key) => !completed.has(key))
+        ?? fileKeys[0]
+        ?? null;
+      expanded = fallbackKey ? new Set([fallbackKey]) : new Set();
+      pendingInitialFocusKeyRef.current = persistedExpandedKeys.length === 0 ? fallbackKey : null;
+    } else {
+      expanded = persistedExpandedKeys.length > 0 ? new Set(persistedExpandedKeys) : new Set(fileKeys);
+      pendingInitialFocusKeyRef.current = null;
+    }
+
+    setCompletedFileKeys(completed);
+    setExpandedFileKeys(expanded);
+  }, [fileKeys, reviewMode, reviewStateStorageKey]);
+
+  useEffect(() => {
+    const validKeys = new Set(fileKeys);
+    writePersistedReviewState(reviewStateStorageKey, {
+      expandedFileKeys: [...expandedFileKeys].filter((key) => validKeys.has(key)),
+      completedFileKeys: [...completedFileKeys].filter((key) => validKeys.has(key)),
+    });
+  }, [completedFileKeys, expandedFileKeys, fileKeys, reviewStateStorageKey]);
+
+  useLayoutEffect(() => {
+    const pending = pendingScrollAnchorRef.current;
+    if (!pending) {
+      return;
+    }
+
+    pendingScrollAnchorRef.current = null;
+    const section = fileSectionRefs.current[pending.key];
+    if (!section) {
+      return;
+    }
+
+    const nextTop = section.getBoundingClientRect().top;
+    const offset = nextTop - pending.top;
+    if (Math.abs(offset) > 1) {
+      window.scrollBy({ top: offset, behavior: "auto" });
+    }
+  }, [expandedFileKeys]);
 
   const commentsByFile = useMemo(() => {
     const map: CommentsByFile = new Map();
@@ -494,6 +809,100 @@ export default function App() {
     }
     return map;
   }, [comments]);
+
+  const hasFiles = fileSummaries.length > 0;
+
+  const scrollToSection = useCallback((key: string | null) => {
+    if (!key) {
+      return;
+    }
+
+    window.requestAnimationFrame(() => {
+      const section = fileSectionRefs.current[key];
+      section?.scrollIntoView({ behavior: "smooth", block: "start" });
+    });
+  }, []);
+
+  useEffect(() => {
+    if (reviewMode !== "snapshot") {
+      pendingInitialFocusKeyRef.current = null;
+      return;
+    }
+
+    const key = pendingInitialFocusKeyRef.current;
+    if (!key || !expandedFileKeys.has(key)) {
+      return;
+    }
+
+    const activeElement = document.activeElement;
+    if (activeElement && activeElement !== document.body) {
+      return;
+    }
+
+    pendingInitialFocusKeyRef.current = null;
+    focusSectionHeader(key);
+  }, [expandedFileKeys, focusSectionHeader, reviewMode]);
+
+  const loadSnapshotDiff = useCallback((path: string) => {
+    if (snapshotDiffsRef.current[path] !== undefined) {
+      return Promise.resolve(snapshotDiffsRef.current[path]);
+    }
+
+    const existingPromise = snapshotDiffPromisesRef.current[path];
+    if (existingPromise) {
+      return existingPromise;
+    }
+
+    const promise = fetchFileDiff(path)
+      .then((diff) => {
+        setSnapshotDiffErrors((previous) => {
+          if (!(path in previous)) {
+            return previous;
+          }
+          const next = { ...previous };
+          delete next[path];
+          return next;
+        });
+        setSnapshotDiffs((previous) => ({
+          ...previous,
+          [path]: diff,
+        }));
+        return diff;
+      })
+      .catch((error: unknown) => {
+        const message = error instanceof Error ? error.message : `Failed to load ${path}`;
+        setSnapshotDiffErrors((previous) => ({
+          ...previous,
+          [path]: message,
+        }));
+        throw error;
+      })
+      .finally(() => {
+        delete snapshotDiffPromisesRef.current[path];
+      });
+
+    snapshotDiffPromisesRef.current[path] = promise;
+    return promise;
+  }, []);
+
+  useEffect(() => {
+    if (reviewMode !== "snapshot" || expandedFileKeys.size === 0) {
+      return;
+    }
+
+    const timeoutId = window.setTimeout(() => {
+      for (const key of expandedFileKeys) {
+        if (snapshotDiffsRef.current[key] !== undefined || snapshotDiffErrors[key]) {
+          continue;
+        }
+        void loadSnapshotDiff(key).catch(() => {});
+      }
+    }, 140);
+
+    return () => {
+      window.clearTimeout(timeoutId);
+    };
+  }, [expandedFileKeys, loadSnapshotDiff, reviewMode, snapshotDiffErrors]);
 
   const saveLineDraft = useCallback((body: string) => {
     const draft = activeDraftRef.current;
@@ -573,17 +982,117 @@ export default function App() {
     setFileDraftTarget((current) => (current === file ? null : file));
   }, []);
 
-  const onScrollTo = useCallback((key: string) => {
-    const section = fileSectionRefs.current[key];
-    if (!section) {
-      return;
+  const onToggleExpanded = useCallback((key: string) => {
+    if (reviewMode === "snapshot") {
+      const section = fileSectionRefs.current[key];
+      pendingScrollAnchorRef.current = section
+        ? { key, top: section.getBoundingClientRect().top }
+        : null;
     }
-    section.scrollIntoView({ behavior: "smooth", block: "start" });
-  }, []);
+
+    setExpandedFileKeys((previous) => {
+      if (reviewMode === "snapshot") {
+        if (previous.has(key)) {
+          return new Set();
+        }
+
+        return new Set([key]);
+      }
+
+      const next = new Set(previous);
+      if (next.has(key)) {
+        next.delete(key);
+      } else {
+        next.add(key);
+      }
+      return next;
+    });
+  }, [reviewMode]);
+
+  const onRetryLoad = useCallback((key: string) => {
+    setSnapshotDiffErrors((previous) => {
+      if (!(key in previous)) {
+        return previous;
+      }
+      const next = { ...previous };
+      delete next[key];
+      return next;
+    });
+    void loadSnapshotDiff(key).catch(() => {});
+  }, [loadSnapshotDiff]);
+
+  const onToggleCompleted = useCallback((key: string) => {
+    setCompletedFileKeys((previous) => {
+      const next = new Set(previous);
+      const willBeViewed = !next.has(key);
+      if (next.has(key)) {
+        next.delete(key);
+      } else {
+        next.add(key);
+      }
+
+      if (reviewMode === "snapshot" && willBeViewed) {
+        const nextKey = findNextUnviewedFileKey(fileKeys, next, key);
+        setExpandedFileKeys(nextKey ? new Set([nextKey]) : new Set());
+        scrollToSection(nextKey);
+        focusSectionHeader(nextKey);
+      }
+
+      return next;
+    });
+  }, [fileKeys, focusSectionHeader, reviewMode, scrollToSection]);
 
   const sectionRef = useCallback((key: string, node: HTMLDivElement | null) => {
     fileSectionRefs.current[key] = node;
   }, []);
+
+  useEffect(() => {
+    if (reviewMode !== "snapshot" || fileKeys.length === 0) {
+      return;
+    }
+
+    const handleKeyDown = (event: globalThis.KeyboardEvent) => {
+      if (event.key !== "Tab" || event.defaultPrevented || isTextEntryTarget(event.target)) {
+        return;
+      }
+
+      const activeElement = document.activeElement;
+      const section = activeElement instanceof HTMLElement
+        ? activeElement.closest<HTMLElement>("[data-file-key]")
+        : null;
+      const currentKey = section?.dataset.fileKey
+        ?? [...expandedFileKeys][0]
+        ?? fileKeys[0]
+        ?? null;
+
+      if (!currentKey) {
+        return;
+      }
+
+      event.preventDefault();
+      const direction = event.shiftKey ? -1 : 1;
+      const currentIndex = fileKeys.indexOf(currentKey);
+      if (currentIndex === -1) {
+        const wrappedKey = event.shiftKey ? fileKeys[fileKeys.length - 1] : fileKeys[0];
+        setExpandedFileKeys(new Set([wrappedKey]));
+        scrollToSection(wrappedKey);
+        focusSectionHeader(wrappedKey);
+        return;
+      }
+
+      const nextIndex = (currentIndex + direction + fileKeys.length) % fileKeys.length;
+      const nextKey = fileKeys[nextIndex];
+
+      setExpandedFileKeys(new Set([nextKey]));
+      scrollToSection(nextKey);
+      focusSectionHeader(nextKey);
+    };
+
+    window.addEventListener("keydown", handleKeyDown);
+    return () => {
+      window.removeEventListener("keydown", handleKeyDown);
+    };
+  }, [expandedFileKeys, fileKeys, focusSectionHeader, reviewMode, scrollToSection]);
 
   const handleManualCopy = useCallback(async () => {
     if (!clipboardText) {
@@ -629,8 +1138,14 @@ export default function App() {
     }));
 
     try {
+      let reviewDiff = diffString;
+      if (reviewMode === "snapshot") {
+        const loadedDiffs = await Promise.all(snapshotFiles.map((file) => loadSnapshotDiff(file.path)));
+        reviewDiff = loadedDiffs.join("");
+      }
+
       const response = await submitComments({
-        diff: diffString,
+        diff: reviewDiff,
         globalComment: trimmedGlobal,
         comments: payloadComments,
       });
@@ -658,7 +1173,7 @@ export default function App() {
     return (
       <div className="page-shell">
         <div className="empty-state">
-          <h2>Loading diff...</h2>
+          <h2>Loading review...</h2>
         </div>
       </div>
     );
@@ -678,56 +1193,55 @@ export default function App() {
   return (
     <div className="page-shell">
       <div className="header">
-        <h1>Code Review</h1>
+        <div className="header-copy">
+          <h1>Code Review</h1>
+          <p>{reviewSubtitle}</p>
+        </div>
         <div className="view-toggle">
-          <button
-            className={view === "unified" ? "active" : ""}
-            onClick={() => setView("unified")}
-            type="button"
-          >
-            Unified
-          </button>
-          <button
-            className={view === "split" ? "active" : ""}
-            onClick={() => setView("split")}
-            type="button"
-          >
-            Split
-          </button>
+          <div className="rfa-view-toggle-buttons">
+            <button
+              className={view === "unified" ? "active" : ""}
+              onClick={() => setView("unified")}
+              type="button"
+            >
+              Unified
+            </button>
+            <button
+              className={view === "split" ? "active" : ""}
+              onClick={() => setView("split")}
+              type="button"
+            >
+              Split
+            </button>
+          </div>
         </div>
       </div>
 
-      {files.length === 0 ? (
+      {!hasFiles ? (
         <div className="empty-state">
-          <h2>No changes</h2>
-          <p>No uncommitted changes found. Make some changes and refresh.</p>
+          <h2>{reviewMode === "snapshot" ? "No files to review" : "No changes"}</h2>
+          <p>
+            {reviewMode === "snapshot"
+              ? "No tracked or eligible untracked files were found for snapshot review."
+              : "No uncommitted changes found. Make some changes and refresh."}
+          </p>
         </div>
       ) : (
         <div className="diff-container">
-          <div className="rfa-file-list" aria-label="Changed files">
-            {fileSummaries.map((summary) => (
-              <FileListItem
+          {reviewMode === "snapshot"
+            ? fileSummaries.map((summary) => (
+              <FileSection
                 key={summary.key}
+                fileDiff={snapshotFileDiffs[summary.key] ?? null}
                 fileKey={summary.key}
                 file={summary.file}
                 additions={summary.additions}
                 deletions={summary.deletions}
-                onScrollTo={onScrollTo}
-              />
-            ))}
-          </div>
-
-          {files.map((fileDiff, index) => {
-            const file = getFileName(fileDiff);
-            const fileKey = `${file}-${index}`;
-
-            return (
-              <FileSection
-                key={fileKey}
-                fileDiff={fileDiff}
-                fileKey={fileKey}
-                file={file}
                 view={view}
+                reviewMode={reviewMode}
+                expanded={expandedFileKeys.has(summary.key)}
+                completed={completedFileKeys.has(summary.key)}
+                loadError={snapshotDiffErrors[summary.key] ?? null}
                 submitted={submitted}
                 commentsByFile={commentsByFile}
                 activeDraft={activeDraft}
@@ -739,10 +1253,48 @@ export default function App() {
                 onSaveFileComment={saveFileComment}
                 onRemoveComment={removeComment}
                 onToggleFileDraft={onToggleFileDraft}
+                onToggleExpanded={onToggleExpanded}
+                onToggleCompleted={onToggleCompleted}
+                onRetryLoad={onRetryLoad}
                 sectionRef={sectionRef}
               />
-            );
-          })}
+            ))
+            : files.map((fileDiff, index) => {
+              const file = getFileName(fileDiff);
+              const fileKey = `${file}-${index}`;
+              const stats = getFileStats(fileDiff);
+
+              return (
+                <FileSection
+                  key={fileKey}
+                  fileDiff={fileDiff}
+                  fileKey={fileKey}
+                  file={file}
+                  additions={stats.additions}
+                  deletions={stats.deletions}
+                  view={view}
+                  reviewMode={reviewMode}
+                  expanded={expandedFileKeys.has(fileKey)}
+                  completed={completedFileKeys.has(fileKey)}
+                  loadError={null}
+                  submitted={submitted}
+                  commentsByFile={commentsByFile}
+                  activeDraft={activeDraft}
+                  fileDraftTarget={fileDraftTarget}
+                  rangeAnchor={rangeAnchor}
+                  onLineClick={onLineClick}
+                  onSaveLineDraft={saveLineDraft}
+                  onCancelLineDraft={cancelLineDraft}
+                  onSaveFileComment={saveFileComment}
+                  onRemoveComment={removeComment}
+                  onToggleFileDraft={onToggleFileDraft}
+                  onToggleExpanded={onToggleExpanded}
+                  onToggleCompleted={onToggleCompleted}
+                  onRetryLoad={onRetryLoad}
+                  sectionRef={sectionRef}
+                />
+              );
+            })}
         </div>
       )}
 

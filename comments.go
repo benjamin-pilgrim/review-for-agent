@@ -57,7 +57,7 @@ type markdownTemplateData struct {
 	Files      []markdownFile
 }
 
-func handleComments(w http.ResponseWriter, r *http.Request) {
+func handleComments(w http.ResponseWriter, r *http.Request, options ServerOptions) {
 	var req SubmitRequest
 	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
 		http.Error(w, "invalid JSON: "+err.Error(), http.StatusBadRequest)
@@ -108,7 +108,13 @@ func handleComments(w http.ResponseWriter, r *http.Request) {
 	fmt.Printf("Wrote %s\n", jsonPath)
 	fmt.Printf("Wrote %s\n", mdPath)
 
-	clipboardText := "review my comments on these changes in @" + mdPath
+	clipboardText := "review my comments on "
+	if options.ReviewMode == ReviewModeSnapshot {
+		clipboardText += "this snapshot in @"
+	} else {
+		clipboardText += "these changes in @"
+	}
+	clipboardText += mdPath
 
 	w.Header().Set("Content-Type", "application/json")
 	json.NewEncoder(w).Encode(map[string]string{
